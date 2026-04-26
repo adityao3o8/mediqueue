@@ -1,0 +1,123 @@
+---
+- name: Build and push Docker images to ECR
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars:
+    aws_region: us-east-1
+    aws_account_id: "214602741417"
+    ecr_registry: "{{ aws_account_id }}.dkr.ecr.{{ aws_region }}.amazonaws.com"
+    ecs_cluster_name: hospital-queue-cluster
+    image_tag: "{{ lookup('pipe', 'date +%Y%m%d%H%M%S') }}"
+    ecs_deployments:
+      - service_name: hospital-queue-backend-service
+        image_repo: hospital-queue-backend
+        container_name: hospital-queue-backend
+      - service_name: hospital-queue-frontend-service
+        image_repo: hospital-queue-frontend
+        container_name: hospital-queue-frontend
+
+  tasks:
+    - name: Authenticate Docker with AWS ECR
+      ansible.builtin.shell: >
+        aws ecr get-login-password --region {{ aws_region }}
+        | docker login --username AWS --password-stdin {{ ecr_registry }}
+
+    - name: Build backend image for linux amd64 with unique tag
+      ansible.builtin.command: >
+        docker buildx build --platform linux/amd64
+        -t hospital-queue-backend:{{ image_tag }}
+        -t hospital-queue-backend:latest
+        ./backend --load
+      args:
+        chdir: "{{ playbook_dir }}/.."
+
+    - name: Build frontend image for linux amd64 with unique tag
+      ansible.builtin.command: >
+        docker buildx build --platform linux/amd64
+        -t hospital-queue-frontend:{{ image_tag }}
+        -t hospital-queue-frontend:latest
+        ./frontend --load
+      args:
+        chdir: "{{ playbook_dir }}/.."
+
+    - name: Tag local images for ECR (latest and unique tag)
+      ansible.builtin.shell: |
+        docker tag {{ item.image_repo }}:{{ image_tag }} {{ ecr_registry }}/{{ item.image_repo }}:{{ image_tag }}
+        docker tag {{ item.image_repo }}:latest {{ ecr_registry }}/{{ item.image_repo }}:latest
+      loop: "{{ ecs_deployments }}"
+
+    - name: Push ECR images (latest and unique tag)
+      ansible.builtin.shell: |
+        docker push {{ ecr_registry }}/{{ item.image_repo }}:{{ image_tag }}
+        docker push {{ ecr_registry }}/{{ item.image_repo }}:latest
+      loop: "{{ ecs_deployments }}"
+
+    - name: Register new task definitions and update ECS services
+      ansible.builtin.shell: |
+        set -euo pipefail
+        current_td=$(aws ecs describe-services \
+          --cluster {{ ecs_cluster_name }} \
+          --services {{ item.service_name }} \
+          --region {{ aws_region }} \
+          --query "services[0].taskDefinition" \
+          --output text)
+
+        aws ecs describe-task-definition \
+          --task-definition "$current_td" \
+          --region {{ aws_region }} \
+          --query "taskDefinition" \
+          --output json > /tmp/current-td-{{ item.service_name }}.json
+
+        python3 - <<'PY'
+        import json
+
+        service_name = "{{ item.service_name }}"
+        container_name = "{{ item.container_name }}"
+        new_image = "{{ ecr_registry }}/{{ item.image_repo }}:{{ image_tag }}"
+        in_path = f"/tmp/current-td-{service_name}.json"
+        out_path = f"/tmp/new-td-{service_name}.json"
+
+        with open(in_path, "r", encoding="utf-8") as f:
+            td = json.load(f)
+
+        for key in [
+            "taskDefinitionArn",
+            "revision",
+            "status",
+            "requiresAttributes",
+            "compatibilities",
+            "registeredAt",
+            "registeredBy",
+            "deregisteredAt",
+        ]:
+            td.pop(key, None)
+
+        for container in td.get("containerDefinitions", []):
+            if container.get("name") == container_name:
+                container["image"] = new_image
+
+        with open(out_path, "w", encoding="utf-8") as f:
+            json.dump(td, f)
+        PY
+
+        new_td_arn=$(aws ecs register-task-definition \
+          --region {{ aws_region }} \
+          --cli-input-json file:///tmp/new-td-{{ item.service_name }}.json \
+          --query "taskDefinition.taskDefinitionArn" \
+          --output text)
+
+        aws ecs update-service \
+          --cluster {{ ecs_cluster_name }} \
+          --service {{ item.service_name }} \
+          --task-definition "$new_td_arn" \
+          --force-new-deployment \
+          --region {{ aws_region }}
+      args:
+        executable: /bin/bash
+      loop: "{{ ecs_deployments }}"
+
+    - name: Show deployed tag
+      ansible.builtin.debug:
+        msg: "Deployment completed with image tag {{ image_tag }}"
